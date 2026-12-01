@@ -49,6 +49,8 @@ extern "C" {
 
 /* USER CODE END EM */
 
+void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim);
+
 /* Exported functions prototypes ---------------------------------------------*/
 void Error_Handler(void);
 
@@ -62,12 +64,18 @@ void Error_Handler(void);
 #define USER_Btn_EXTI_IRQn EXTI15_10_IRQn
 #define MCO_Pin GPIO_PIN_0
 #define MCO_GPIO_Port GPIOH
+#define Light_A1_Pin GPIO_PIN_0
+#define Light_A1_GPIO_Port GPIOC
 #define RMII_MDC_Pin GPIO_PIN_1
 #define RMII_MDC_GPIO_Port GPIOC
+#define Rotary_A2_Pin GPIO_PIN_3
+#define Rotary_A2_GPIO_Port GPIOC
 #define RMII_REF_CLK_Pin GPIO_PIN_1
 #define RMII_REF_CLK_GPIO_Port GPIOA
 #define RMII_MDIO_Pin GPIO_PIN_2
 #define RMII_MDIO_GPIO_Port GPIOA
+#define Temp_A0_Pin GPIO_PIN_3
+#define Temp_A0_GPIO_Port GPIOA
 #define RMII_CRS_DV_Pin GPIO_PIN_7
 #define RMII_CRS_DV_GPIO_Port GPIOA
 #define RMII_RXD0_Pin GPIO_PIN_4
@@ -76,9 +84,15 @@ void Error_Handler(void);
 #define RMII_RXD1_GPIO_Port GPIOC
 #define LD1_Pin GPIO_PIN_0
 #define LD1_GPIO_Port GPIOB
+#define RELAY_D7_Pin GPIO_PIN_13
+#define RELAY_D7_GPIO_Port GPIOF
 #define Button_PIN_D4_Pin GPIO_PIN_14
 #define Button_PIN_D4_GPIO_Port GPIOF
 #define Button_PIN_D4_EXTI_IRQn EXTI15_10_IRQn
+#define BUZZER_D6_Pin GPIO_PIN_9
+#define BUZZER_D6_GPIO_Port GPIOE
+#define SERVO_D5_Pin GPIO_PIN_11
+#define SERVO_D5_GPIO_Port GPIOE
 #define RMII_TXD1_Pin GPIO_PIN_13
 #define RMII_TXD1_GPIO_Port GPIOB
 #define LD3_Pin GPIO_PIN_14

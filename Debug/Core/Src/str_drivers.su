@@ -1,0 +1,4 @@
+../Core/Src/str_drivers.c:20:6:STR_Drivers_Init	16	static
+../Core/Src/str_drivers.c:40:6:STR_Drivers_Tau1_Step	16	static
+../Core/Src/str_drivers.c:54:6:STR_Drivers_SS_Step	16	static
+../Core/Src/str_drivers.c:72:6:STR_Drivers_Tau2_Step	16	static
