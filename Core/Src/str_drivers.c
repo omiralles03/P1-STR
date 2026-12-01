@@ -41,6 +41,11 @@
 #define STR_NTC_R0_OHM                  100000.0f /* Resistencia nominal a 25 C (100 kOhm) */
 #define STR_NTC_T0_KELVIN               298.15f   /* 25.0 C en Kelvin */
 #define STR_ADC_MAX_VALUE               4095.0f   /* Resolucio ADC de 12 bits */
+#define STR_ADC_VREF_V					3.3f
+#define STR_SENSOR_VCC_V				5.0f
+
+/* Light sensor */
+#define STR_LIGHT_ADC_MAX				1760U
 
 /* Rang de llindar configurable amb el potenciometre Grove Rotary Angle (15..40 C) */
 #define STR_THRESH_MIN_C                15.0f
@@ -80,6 +85,7 @@
 static STR_HwHandles_t   s_hw = { NULL, NULL, NULL };
 static SemaphoreHandle_t s_adcMutex = NULL;
 static bool              s_lcdPresent = false;
+static volatile bool	 s_lcd_needs_reInit = false;
 static uint8_t           s_rgbAddr = 0U; /* 0 = no detectat, 0xC4 (v1.4) o 0x60 (v5) */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -177,8 +183,8 @@ static float prvAdcToTemperatureC(uint16_t raw)
   {
     return STR_DEFAULT_TEMP_C;
   }
-
-  float r_ntc = ((STR_ADC_MAX_VALUE / (float)raw) - 1.0f) * STR_NTC_R0_OHM;
+  float v_out = ((float) raw / STR_ADC_MAX_VALUE) * STR_ADC_VREF_V;
+  float r_ntc = ((STR_SENSOR_VCC_V / v_out) - 1.0f) * STR_NTC_R0_OHM;
   float inv_t = (logf(r_ntc / STR_NTC_R0_OHM) / STR_NTC_BETA) + (1.0f / STR_NTC_T0_KELVIN);
   return (1.0f / inv_t) - 273.15f;
 }
@@ -305,6 +311,49 @@ static void prvLcdInit(void)
 }
 
 /**
+ * @brief Reinicialitza rapidament el periferic I2C1 i els xips LCD/RGB (~8 ms)
+ *        per recuperar la pantalla despres d'una caiguda de tensio del servo.
+ */
+static void prvLcdReinit(void)
+{
+	if (s_hw.hi2c == NULL)
+	{
+		return;
+	}
+
+	/* Reseteja possibles errors del periferic I2C1 */
+	(void)HAL_I2C_DeInit(s_hw.hi2c);
+	(void)HAL_I2C_Init(s_hw.hi2c);
+
+	if (HAL_I2C_IsDeviceReady(s_hw.hi2c, LCD_I2C_ADDR, 2U, STR_I2C_TIMEOUT_MS) != HAL_OK)
+	{
+		return;
+	}
+	s_lcdPresent = true;
+
+	/* Reconfigura el controlador de text HD44780 en mode 2 linies */
+	prvLcdSendCmd(LCD_CMD_FUNCTION_2LINE);
+	STR_BusyWait_CPU_ms(5U);
+	prvLcdSendCmd(LCD_CMD_FUNCTION_2LINE);
+	STR_BusyWait_CPU_ms(1U);
+	prvLcdSendCmd(LCD_CMD_DISPLAY_ON);
+	prvLcdSendCmd(LCD_CMD_ENTRY_MODE);
+
+	/* Reconfigura el controlador de color RGB */
+	if (s_rgbAddr == RGB_I2C_ADDR_V4)
+	{
+		prvRgbWriteReg(RGB_REG_MODE1, 0x00U);
+		prvRgbWriteReg(RGB_REG_OUTPUT, 0xAAU);
+		prvRgbWriteReg(RGB_REG_MODE2, 0x20U);
+	}
+	else if (s_rgbAddr == RGB_I2C_ADDR_V5)
+	{
+		prvRgbWriteReg(0x00U, 0x07U);
+		prvRgbWriteReg(0x04U, 0x15U);
+	}
+}
+
+/**
  * @brief Estableix el color del retroil·luminat RGB de la pantalla Grove LCD.
  */
 static void prvLcdSetColor(uint8_t r, uint8_t g, uint8_t b)
@@ -418,7 +467,7 @@ void STR_Drivers_SS_Begin(STR_SystemState_t *state, uint32_t req_id)
   }
 
   /* Alterna el servo entre 180 i 0 graus a cada peticio aperiòdica per veure el moviment */
-  uint8_t target_angle = ((req_id % 2U) != 0U) ? 180U : 0U;
+  uint8_t target_angle = ((req_id % 2U) != 0U) ? 135U : 45U;
 
   /* Activa el Grove Buzzer v1.2 (D6 / PE9) i mou el Grove Analog Servo (D5 / PE11) */
   HAL_GPIO_WritePin(BUZZER_D6_GPIO_Port, BUZZER_D6_Pin, GPIO_PIN_SET);
@@ -437,6 +486,11 @@ void STR_Drivers_SS_End(STR_SystemState_t *state)
   if (state != NULL)
   {
     state->buzzer_active = false;
+    s_lcd_needs_reInit = true;
+  }
+  if (s_hw.htim != NULL)
+  {
+	__HAL_TIM_SET_COMPARE(s_hw.htim, TIM_CHANNEL_2, 0U);
   }
 }
 
@@ -449,7 +503,8 @@ void STR_Drivers_Tau2_Step(STR_SystemState_t *state, uint32_t current_q)
 
   /* 1. Llegeix el Grove Light Sensor v1.2 al port A1 (PC0 / ADC1_IN10) */
   uint16_t light_raw = prvReadAdcChannel(ADC_CHANNEL_10);
-  uint8_t  light_pct = (uint8_t)(((uint32_t)light_raw * 100U) / 4095U);
+  uint16_t light_clamped = (light_raw > STR_LIGHT_ADC_MAX) ? STR_LIGHT_ADC_MAX : light_raw;
+  uint8_t light_pct = (uint8_t)(((uint32_t)light_clamped * 100U) / (STR_LIGHT_ADC_MAX));
 
   /* 2. Llegeix el Grove Rotary Angle Sensor v1.2 al port A2 (PC3 / ADC1_IN13)
    *    i el mapeja a un llindar de temperatura entre 15.0 C i 40.0 C */
@@ -461,6 +516,12 @@ void STR_Drivers_Tau2_Step(STR_SystemState_t *state, uint32_t current_q)
   state->pot_raw          = pot_raw;
   state->temp_threshold_c = threshold_c;
   state->current_q        = current_q;
+
+  if (s_lcd_needs_reInit)
+  {
+	s_lcd_needs_reInit = false;
+	prvLcdReinit();
+  }
 
   /* 3. Actualitza la pantalla Grove LCD RGB Backlight v1.4 si esta connectada */
   if (s_lcdPresent)
@@ -496,15 +557,15 @@ void STR_Drivers_Tau2_Step(STR_SystemState_t *state, uint32_t current_q)
     /* Color de fons dinamic: Vermell=Rele ON, Groc=Q esgotada, Verd=Normal */
     if (relay_on)
     {
-      prvLcdSetColor(255U, 30U, 0U);
+      prvLcdSetColor(255U, 0U, 0U);
     }
     else if (current_q == 0U)
     {
-      prvLcdSetColor(255U, 180U, 0U);
+      prvLcdSetColor(255U, 150U, 0U);
     }
     else
     {
-      prvLcdSetColor(0U, 200U, 60U);
+      prvLcdSetColor(0U, 255U, 0U);
     }
   }
 }
