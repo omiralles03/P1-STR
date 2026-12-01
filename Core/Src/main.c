@@ -171,7 +171,12 @@ int main(void)
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
-  STR_App_Init(&huart3);
+  const STR_HwHandles_t str_hw = {
+    .hadc = &hadc1,
+    .hi2c = &hi2c1,
+    .htim = &htim1
+  };
+  STR_App_Init(&huart3, &str_hw);
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */

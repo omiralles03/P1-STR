@@ -61,14 +61,14 @@ Amb les activacions aperiòdiques de referència **`A1` a `t = 2 s`**, **`A2` a 
 
 | Port Grove | Pin Nucleo (Arduino Uno R3) | Perifèric STM32 | Dispositiu Grove | Tasca | Estat actual |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| **`A0`** | `PA3` | `ADC1_IN3` | Grove Temperature Sensor v1.2 | `τ1` | Stub (Fase 2) |
-| **`A1`** | `PC0` | `ADC1_IN10` | Grove Light Sensor v1.2 | `τ2` | Stub (Fase 2) |
-| **`A2`** | `PC3` | `ADC1_IN13` | Grove Rotary Angle Sensor v1.2 | `τ2` | Stub (Fase 2) |
-| **`D4`** | **`PF14`** (`Button_PIN_D4`) | **`EXTI14` (`EXTI15_10_IRQn`, prio 5)** | Grove Button v1.2 | `SS` | **Actiu (Fase 1)** |
-| **`D5`** | `PE11` | `TIM1_CH2` (PWM 50 Hz) | Grove Analog Servo | `SS` | Stub (Fase 2) |
-| **`D6`** | `PE9` | `TIM1_CH1` / `GPIO_Output` | Grove Buzzer v1.2 | `SS` | Stub (Fase 2) |
-| **`D7`** | `PF13` | `GPIO_Output` | Grove Relay v1.2 | `τ1` | Stub (Fase 2) |
-| **`I2C` (`D14/D15`)** | `PB9` (SDA) / `PB8` (SCL) | `I2C1` (`0x3E` LCD, `0x62` RGB) | Grove LCD RGB Backlight v1.4 | `τ2` | Stub (Fase 2) |
+| **`A0`** | `PA3` (`Temp_A0`) | `ADC1_IN3` | Grove Temperature Sensor v1.2 | `τ1` | **Actiu (Fase 2)** |
+| **`A1`** | `PC0` (`Light_A1`) | `ADC1_IN10` | Grove Light Sensor v1.2 | `τ2` | **Actiu (Fase 2)** |
+| **`A2`** | `PC3` (`Rotary_A2`) | `ADC1_IN13` | Grove Rotary Angle Sensor v1.2 | `τ2` | **Actiu (Fase 2)** |
+| **`D4`** | **`PF14`** (`Button_PIN_D4`) | **`EXTI14` (`EXTI15_10_IRQn`, prio 5)** | Grove Button v1.2 | `SS` | **Actiu (Fase 1+2)** |
+| **`D5`** | `PE11` (`SERVO_D5`) | `TIM1_CH2` (PWM 50 Hz, 1–2 ms) | Grove Analog Servo | `SS` | **Actiu (Fase 2)** |
+| **`D6`** | `PE9` (`BUZZER_D6`) | `GPIO_Output` | Grove Buzzer v1.2 | `SS` | **Actiu (Fase 2)** |
+| **`D7`** | `PF13` (`RELAY_D7`) | `GPIO_Output` | Grove Relay v1.2 | `τ1` | **Actiu (Fase 2)** |
+| **`I2C` (`D14/D15`)** | `PB9` (SDA) / `PB8` (SCL) | `I2C1` (`0x3E` LCD, `0x62` RGB) | Grove LCD RGB Backlight v1.4 | `τ2` | **Actiu (Fase 2)** |
 
 *Nota d'alimentació del Servo:* Si el Grove Analog Servo provoca caigudes de tensió a la línia `3V3` en arrencar, alimenteu el servo externament a `5 V` compartint `GND` i connectant només el senyal PWM a `D5` (`PE11`).
 

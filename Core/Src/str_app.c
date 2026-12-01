@@ -3,6 +3,13 @@
   * @file    str_app.c
   * @brief   Implementacio del planificador RMS amb Servidor Esporadic (Exercici 5)
   *          sobre STM32F767ZI (96 MHz) i FreeRTOS CMSIS_V2.
+  *
+  *          Arquitectura de tasques (de major a menor prioritat):
+  *          - Tmr Svc (prio 48) : Executa les reposicions +1 de Q exactament a t_A + P.
+  *          - Tau1    (prio 40) : Tasca periodica T1=5s, C1=1s (Temperatura + Rele, LED Verd).
+  *          - ServEsp (prio 32) : Servidor Esporadic P=10s, Q=2s (Buzzer + Servo, LED Vermell).
+  *          - Tau2    (prio 24) : Tasca periodica T2=10s, C2=2s (Llum + Pot + LCD, LED Blau).
+  *          - Logger  (prio  8) : Drena la cua de traces per USART3 sense bloquejar les tasques STR.
   ******************************************************************************
   */
 
@@ -53,18 +60,28 @@
 #define STR_STACK_TAU2              384U
 #define STR_STACK_LOGGER            384U
 
-/* Mascares d'estat actiu a CPU per governar els LEDs sense interferencies */
+/* Mascares d'estat actiu a CPU per governar els LEDs de la Nucleo sense solapaments */
 #define STR_CPU_MASK_TAU2           (1U << 0)
 #define STR_CPU_MASK_SS             (1U << 1)
 #define STR_CPU_MASK_TAU1           (1U << 2)
 
+/* Llindar maxim (ms) assumible com a temps propi del driver abans de detectar preempcio */
+#define STR_MAX_DRIVER_STEP_MS      50U
+
 /* Private typedef -----------------------------------------------------------*/
+
+/**
+ * @brief Esdeveniment enviat des de la ISR del boto (EXTI) cap a la cua de SS.
+ */
 typedef struct
 {
-  uint32_t   req_id;
-  TickType_t arrival_tick;
+  uint32_t   req_id;        /**< Numero sequencial de peticio aperiòdica (1, 2, 3...) */
+  TickType_t arrival_tick;  /**< Instant exacte d'arribada (ms) capturat dins la ISR */
 } STR_AperiodicEvent_t;
 
+/**
+ * @brief Tipus d'esdeveniments que la tasca Logger formata i envia per USART3.
+ */
 typedef enum
 {
   STR_LOG_BOOT = 0,
@@ -81,6 +98,10 @@ typedef enum
   STR_LOG_SS_TMR_ERR
 } STR_LogEventType_t;
 
+/**
+ * @brief Missatge compacte encolat per les tasques o ISR cap al Logger.
+ *        Evita executar snprintf() o HAL_UART_Transmit() dins tasques critiques.
+ */
 typedef struct
 {
   TickType_t         tick;
@@ -88,15 +109,17 @@ typedef struct
   uint32_t           arg1;
   uint32_t           arg2;
   uint32_t           arg3;
+  int32_t            val1;
+  int32_t            val2;
 } STR_LogMsg_t;
 
 /* Private variables ---------------------------------------------------------*/
 static UART_HandleTypeDef *s_logUart = NULL;
 
-static QueueHandle_t     s_aperiodicQueue = NULL;
-static QueueHandle_t     s_logQueue       = NULL;
-static SemaphoreHandle_t s_ssCapacitySem  = NULL;
-static TimerHandle_t     s_replenishTimers[STR_SS_Q_MAX];
+static QueueHandle_t     s_aperiodicQueue = NULL; /* Cua de peticions aperiòdiques */
+static QueueHandle_t     s_logQueue       = NULL; /* Cua de traces cap a USART3 */
+static SemaphoreHandle_t s_ssCapacitySem  = NULL; /* Semàfor comptador de capacitat Q */
+static TimerHandle_t     s_replenishTimers[STR_SS_Q_MAX]; /* Pool de timers one-shot */
 
 static volatile uint32_t s_capacityQ       = STR_SS_Q_MAX;
 static volatile uint8_t  s_timerInUse[STR_SS_Q_MAX];
@@ -106,15 +129,22 @@ static volatile uint32_t   s_aperiodicSeq  = 0U;
 static volatile TickType_t s_lastBtnTick   = 0U;
 static volatile uint8_t    s_btnFirstPress = 1U;
 
-static TickType_t        s_systemStartTick = 0U;
+static TickType_t        s_systemStartTick = 0U; /* Referencia t=0 comuna per tau1 i tau2 */
 static STR_SystemState_t s_sysState;
 
 /* Private function prototypes -----------------------------------------------*/
-static void prvUpdateCpuLeds(void);
-static void prvTaskEnterCpu(uint32_t mask);
-static void prvTaskExitCpu(uint32_t mask);
+static void    prvUpdateCpuLeds(void);
+static void    prvTaskEnterCpu(uint32_t mask);
+static void    prvTaskExitCpu(uint32_t mask);
+static int32_t prvFloatToTenths(float val);
+static void    prvRunRemainingCpuMs(uint32_t target_ms, uint32_t driver_start_cyccnt);
 
-static void prvLogEvent(STR_LogEventType_t type, uint32_t arg1, uint32_t arg2, uint32_t arg3);
+static void prvLogEvent(STR_LogEventType_t type,
+                        uint32_t arg1,
+                        uint32_t arg2,
+                        uint32_t arg3,
+                        int32_t val1,
+                        int32_t val2);
 static void prvLogEventFromISR(TickType_t tick,
                                STR_LogEventType_t type,
                                uint32_t arg1,
@@ -131,15 +161,23 @@ static void prvTaskLogger(void *pvParameters);
 /* Private functions ---------------------------------------------------------*/
 
 /**
+ * @brief Converteix un float a decimes enteres arrodonides per imprimir-lo sense %f.
+ */
+static int32_t prvFloatToTenths(float val)
+{
+  return (val >= 0.0f) ? (int32_t)(val * 10.0f + 0.5f) : (int32_t)(val * 10.0f - 0.5f);
+}
+
+/**
  * @brief Actualitza els 3 LEDs de la Nucleo mostrant exclusivament la tasca
  *        activa de maxima prioritat (Verd=tau1, Vermell=SS, Blau=tau2).
- * @note  S'ha de cridar dins d'una seccio critica.
+ * @note  S'ha de cridar dins d'una seccio critica per evitar condicions de cursa.
  */
 static void prvUpdateCpuLeds(void)
 {
-  GPIO_PinState ld1 = GPIO_PIN_RESET; /* Verd  - tau1 */
-  GPIO_PinState ld3 = GPIO_PIN_RESET; /* Vermell - SS */
-  GPIO_PinState ld2 = GPIO_PIN_RESET; /* Blau  - tau2 */
+  GPIO_PinState ld1 = GPIO_PIN_RESET; /* Verd    - tau1 */
+  GPIO_PinState ld3 = GPIO_PIN_RESET; /* Vermell - SS   */
+  GPIO_PinState ld2 = GPIO_PIN_RESET; /* Blau    - tau2 */
 
   if ((s_activeCpuMask & STR_CPU_MASK_TAU1) != 0U)
   {
@@ -159,6 +197,9 @@ static void prvUpdateCpuLeds(void)
   HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, ld2);
 }
 
+/**
+ * @brief Marca una tasca com a activa a CPU i actualitza els LEDs atomicament.
+ */
 static void prvTaskEnterCpu(uint32_t mask)
 {
   taskENTER_CRITICAL();
@@ -167,6 +208,9 @@ static void prvTaskEnterCpu(uint32_t mask)
   taskEXIT_CRITICAL();
 }
 
+/**
+ * @brief Marca una tasca com a fora de CPU i restaura el LED de la tasca subjacent.
+ */
 static void prvTaskExitCpu(uint32_t mask)
 {
   taskENTER_CRITICAL();
@@ -175,7 +219,43 @@ static void prvTaskExitCpu(uint32_t mask)
   taskEXIT_CRITICAL();
 }
 
-static void prvLogEvent(STR_LogEventType_t type, uint32_t arg1, uint32_t arg2, uint32_t arg3)
+/**
+ * @brief Completa el temps de comput C_i restant descomptant els mil·lisegons
+ *        reals que ha trigat el driver de maquinari (p. ex. ~6 ms d'I2C a tau2).
+ *
+ *        Si la tasca hagues estat desallotjada durant el pas del driver (> 50 ms),
+ *        es limita el descompte per no retallar el temps real de comput C_i.
+ *
+ * @param target_ms           Temps total de comput C_i objectiu (ms).
+ * @param driver_start_cyccnt Valor de DWT->CYCCNT capturat just abans del driver.
+ */
+static void prvRunRemainingCpuMs(uint32_t target_ms, uint32_t driver_start_cyccnt)
+{
+  uint32_t elapsed_cycles = DWT->CYCCNT - driver_start_cyccnt;
+  uint32_t cycles_per_ms  = SystemCoreClock / 1000U;
+  uint32_t elapsed_ms     = (cycles_per_ms > 0U) ? (elapsed_cycles / cycles_per_ms) : 0U;
+
+  /* Si hi ha hagut una preempcio llarga durant el driver, no restem el temps d'altres tasques */
+  if (elapsed_ms > STR_MAX_DRIVER_STEP_MS)
+  {
+    elapsed_ms = 0U;
+  }
+
+  if (target_ms > elapsed_ms)
+  {
+    STR_BusyWait_CPU_ms(target_ms - elapsed_ms);
+  }
+}
+
+/**
+ * @brief Encola un esdeveniment de traça sense bloquejar mai la tasca invocant.
+ */
+static void prvLogEvent(STR_LogEventType_t type,
+                        uint32_t arg1,
+                        uint32_t arg2,
+                        uint32_t arg3,
+                        int32_t val1,
+                        int32_t val2)
 {
   STR_LogMsg_t msg;
 
@@ -189,10 +269,15 @@ static void prvLogEvent(STR_LogEventType_t type, uint32_t arg1, uint32_t arg2, u
   msg.arg1 = arg1;
   msg.arg2 = arg2;
   msg.arg3 = arg3;
+  msg.val1 = val1;
+  msg.val2 = val2;
 
   (void)xQueueSend(s_logQueue, &msg, 0U);
 }
 
+/**
+ * @brief Versio ISR-safe per encolar traces des de HAL_GPIO_EXTI_Callback().
+ */
 static void prvLogEventFromISR(TickType_t tick,
                                STR_LogEventType_t type,
                                uint32_t arg1,
@@ -212,13 +297,16 @@ static void prvLogEventFromISR(TickType_t tick,
   msg.arg1 = arg1;
   msg.arg2 = arg2;
   msg.arg3 = arg3;
+  msg.val1 = 0;
+  msg.val2 = 0;
 
   (void)xQueueSendFromISR(s_logQueue, &msg, pxHigherPriorityTaskWoken);
 }
 
 /**
  * @brief Callback del Software Timer one-shot de reposicio del Servidor Esporadic.
- *        S'executa exactament a t_A + P i retorna +1 unitat a Q (fins a STR_SS_Q_MAX).
+ *        S'executa exactament a t_A + P (10 s despres del consum) dins de Tmr Svc:
+ *        allibera el slot del timer i retorna +1 unitat de capacitat sense superar Q_max.
  */
 static void prvReplenishTimerCallback(TimerHandle_t xTimer)
 {
@@ -244,9 +332,15 @@ static void prvReplenishTimerCallback(TimerHandle_t xTimer)
     (void)xSemaphoreGive(s_ssCapacitySem);
   }
 
-  prvLogEvent(STR_LOG_SS_REPLENISH, slot, q_after, STR_SS_Q_MAX);
+  prvLogEvent(STR_LOG_SS_REPLENISH, slot, q_after, STR_SS_Q_MAX, 0, 0);
 }
 
+/**
+ * @brief Tasca periodica tau1 (Prioritat Alta: T1 = 5 s, C1 = 1 s).
+ *        Llegeix el sensor de temperatura (A0), controla el rele (D7),
+ *        manté el LED Verd encès durant el seu temps de comput i assegura
+ *        periodicitat estricta amb vTaskDelayUntil().
+ */
 static void prvTaskTau1(void *pvParameters)
 {
   TickType_t xLastWakeTime = s_systemStartTick;
@@ -258,18 +352,30 @@ static void prvTaskTau1(void *pvParameters)
     instance++;
 
     prvTaskEnterCpu(STR_CPU_MASK_TAU1);
-    prvLogEvent(STR_LOG_TAU1_START, instance, 0U, 0U);
+    prvLogEvent(STR_LOG_TAU1_START, instance, 0U, 0U, 0, 0);
 
+    uint32_t step_start = DWT->CYCCNT;
     STR_Drivers_Tau1_Step(&s_sysState);
-    STR_BusyWait_CPU_ms(STR_TAU1_COMPUTE_MS);
+    prvRunRemainingCpuMs(STR_TAU1_COMPUTE_MS, step_start);
 
     prvTaskExitCpu(STR_CPU_MASK_TAU1);
-    prvLogEvent(STR_LOG_TAU1_END, instance, 0U, 0U);
+    prvLogEvent(STR_LOG_TAU1_END,
+                instance,
+                s_sysState.relay_on ? 1U : 0U,
+                0U,
+                prvFloatToTenths(s_sysState.temperature_c),
+                prvFloatToTenths(s_sysState.temp_threshold_c));
 
     vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(STR_TAU1_PERIOD_MS));
   }
 }
 
+/**
+ * @brief Servidor Esporadic SS (Prioritat Mitjana: P = 10 s, Q_max = 2 s, C_Ai = 1 s).
+ *        Espera peticions a s_aperiodicQueue, consumeix 1 unitat de Q (o es bloqueja
+ *        si Q == 0 fins a la reposicio), programa una reposicio individual a t_A + 10 s,
+ *        acciona el buzzer + servo i encen el LED Vermell durant C_Ai = 1 s.
+ */
 static void prvTaskSS(void *pvParameters)
 {
   STR_AperiodicEvent_t ev;
@@ -279,10 +385,10 @@ static void prvTaskSS(void *pvParameters)
   {
     if (xQueueReceive(s_aperiodicQueue, &ev, portMAX_DELAY) == pdPASS)
     {
-      /* Comprova si hi ha capacitat Q > 0; si Q == 0, s'espera fins la reposicio */
+      /* Comprova si hi ha capacitat Q > 0; si Q == 0, espera la seguent reposicio */
       if (xSemaphoreTake(s_ssCapacitySem, 0U) != pdTRUE)
       {
-        prvLogEvent(STR_LOG_SS_WAIT_Q, ev.req_id, 0U, STR_SS_Q_MAX);
+        prvLogEvent(STR_LOG_SS_WAIT_Q, ev.req_id, 0U, STR_SS_Q_MAX, 0, 0);
         (void)xSemaphoreTake(s_ssCapacitySem, portMAX_DELAY);
       }
 
@@ -298,6 +404,7 @@ static void prvTaskSS(void *pvParameters)
       }
       q_after = s_capacityQ;
 
+      /* Selecciona un Software Timer lliure del pool de Q_max = 2 temporitzadors */
       for (uint32_t i = 0U; i < STR_SS_Q_MAX; i++)
       {
         if (s_timerInUse[i] == 0U)
@@ -309,6 +416,7 @@ static void prvTaskSS(void *pvParameters)
       }
       taskEXIT_CRITICAL();
 
+      /* Programa la reposicio individual de +1 unitat exactament a t_A + P (10 s) */
       if (slot < STR_SS_Q_MAX)
       {
         if (xTimerStart(s_replenishTimers[slot], 0U) != pdPASS)
@@ -316,32 +424,47 @@ static void prvTaskSS(void *pvParameters)
           taskENTER_CRITICAL();
           s_timerInUse[slot] = 0U;
           taskEXIT_CRITICAL();
-          prvLogEvent(STR_LOG_SS_TMR_ERR, ev.req_id, slot, 0U);
+          prvLogEvent(STR_LOG_SS_TMR_ERR, ev.req_id, slot, 0U, 0, 0);
         }
       }
       else
       {
-        prvLogEvent(STR_LOG_SS_TMR_ERR, ev.req_id, slot, 0U);
+        prvLogEvent(STR_LOG_SS_TMR_ERR, ev.req_id, slot, 0U, 0, 0);
       }
 
       prvLogEvent(STR_LOG_SS_START,
                   ev.req_id,
                   q_after,
-                  (uint32_t)(t_act + pdMS_TO_TICKS(STR_SS_PERIOD_MS)));
+                  (uint32_t)(t_act + pdMS_TO_TICKS(STR_SS_PERIOD_MS)),
+                  0,
+                  0);
 
       prvTaskEnterCpu(STR_CPU_MASK_SS);
 
-      STR_Drivers_SS_Step(&s_sysState, ev.req_id);
-      STR_BusyWait_CPU_ms(STR_SS_COMPUTE_MS);
+      uint32_t step_start = DWT->CYCCNT;
+      STR_Drivers_SS_Begin(&s_sysState, ev.req_id);
+      prvRunRemainingCpuMs(STR_SS_COMPUTE_MS, step_start);
+      STR_Drivers_SS_End(&s_sysState);
 
       prvTaskExitCpu(STR_CPU_MASK_SS);
 
       uint32_t resp_ms = (uint32_t)(xTaskGetTickCount() - ev.arrival_tick);
-      prvLogEvent(STR_LOG_SS_END, ev.req_id, resp_ms, STR_App_GetSSCapacity());
+      prvLogEvent(STR_LOG_SS_END,
+                  ev.req_id,
+                  resp_ms,
+                  STR_App_GetSSCapacity(),
+                  (int32_t)s_sysState.servo_angle_deg,
+                  0);
     }
   }
 }
 
+/**
+ * @brief Tasca periodica tau2 (Prioritat Baixa: T2 = 10 s, C2 = 2 s).
+ *        Llegeix el sensor de llum (A1) i el potenciometre de llindar (A2),
+ *        actualitza la pantalla Grove LCD RGB (I2C1), encen el LED Blau durant
+ *        el seu temps de comput i manté periodicitat sincronitzada a t=0 amb tau1.
+ */
 static void prvTaskTau2(void *pvParameters)
 {
   TickType_t xLastWakeTime = s_systemStartTick;
@@ -353,22 +476,33 @@ static void prvTaskTau2(void *pvParameters)
     instance++;
 
     prvTaskEnterCpu(STR_CPU_MASK_TAU2);
-    prvLogEvent(STR_LOG_TAU2_START, instance, STR_App_GetSSCapacity(), 0U);
+    prvLogEvent(STR_LOG_TAU2_START, instance, STR_App_GetSSCapacity(), 0U, 0, 0);
 
+    uint32_t step_start = DWT->CYCCNT;
     STR_Drivers_Tau2_Step(&s_sysState, STR_App_GetSSCapacity());
-    STR_BusyWait_CPU_ms(STR_TAU2_COMPUTE_MS);
+    prvRunRemainingCpuMs(STR_TAU2_COMPUTE_MS, step_start);
 
     prvTaskExitCpu(STR_CPU_MASK_TAU2);
-    prvLogEvent(STR_LOG_TAU2_END, instance, STR_App_GetSSCapacity(), 0U);
+    prvLogEvent(STR_LOG_TAU2_END,
+                instance,
+                STR_App_GetSSCapacity(),
+                (uint32_t)s_sysState.light_pct,
+                prvFloatToTenths(s_sysState.temp_threshold_c),
+                0);
 
     vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(STR_TAU2_PERIOD_MS));
   }
 }
 
+/**
+ * @brief Tasca auxiliar de baixa prioritat que formata i envia les traces per USART3.
+ *        En executar-se en temps ocios (prioritat 8 < tau2=24), mai introdueix
+ *        jitter ni bloquejos sobre les tasques de temps real ni sobre Tmr Svc.
+ */
 static void prvTaskLogger(void *pvParameters)
 {
   STR_LogMsg_t msg;
-  char buf[160];
+  char buf[192];
   (void)pvParameters;
 
   for (;;)
@@ -381,9 +515,10 @@ static void prvTaskLogger(void *pvParameters)
       {
         case STR_LOG_BOOT:
           len = snprintf(buf, sizeof(buf),
-                         "[%6lu ms] BOOT   STR P1 Ex5 | T1=5s C1=1s | SS P=10s Q=%lus | T2=10s C2=2s | SYSCLK=%lu Hz\r\n",
+                         "[%6lu ms] BOOT   STR P1 Ex5 (Fase 2) | T1=5s C1=1s | SS P=10s Q=%lus | T2=10s C2=2s | LCD=%s | SYSCLK=%lu Hz\r\n",
                          (unsigned long)msg.tick,
                          (unsigned long)msg.arg1,
+                         (msg.arg3 != 0U) ? "OK" : "NO",
                          (unsigned long)msg.arg2);
           break;
 
@@ -395,11 +530,18 @@ static void prvTaskLogger(void *pvParameters)
           break;
 
         case STR_LOG_TAU1_END:
+        {
+          int32_t t_abs = (msg.val1 >= 0) ? (msg.val1 % 10) : -(msg.val1 % 10);
+          int32_t u_abs = (msg.val2 >= 0) ? (msg.val2 % 10) : -(msg.val2 % 10);
           len = snprintf(buf, sizeof(buf),
-                         "[%6lu ms] TAU1   FI    inst=%lu\r\n",
+                         "[%6lu ms] TAU1   FI    inst=%lu T=%ld.%ldC (L=%ld.%ldC) Rele=%s\r\n",
                          (unsigned long)msg.tick,
-                         (unsigned long)msg.arg1);
+                         (unsigned long)msg.arg1,
+                         (long)(msg.val1 / 10), (long)t_abs,
+                         (long)(msg.val2 / 10), (long)u_abs,
+                         (msg.arg2 != 0U) ? "ON" : "OFF");
           break;
+        }
 
         case STR_LOG_TAU2_START:
           len = snprintf(buf, sizeof(buf),
@@ -410,12 +552,17 @@ static void prvTaskLogger(void *pvParameters)
           break;
 
         case STR_LOG_TAU2_END:
+        {
+          int32_t u_abs = (msg.val1 >= 0) ? (msg.val1 % 10) : -(msg.val1 % 10);
           len = snprintf(buf, sizeof(buf),
-                         "[%6lu ms] TAU2   FI    inst=%lu Q=%lu\r\n",
+                         "[%6lu ms] TAU2   FI    inst=%lu Q=%lu Lum=%lu%% Llindar=%ld.%ldC\r\n",
                          (unsigned long)msg.tick,
                          (unsigned long)msg.arg1,
-                         (unsigned long)msg.arg2);
+                         (unsigned long)msg.arg2,
+                         (unsigned long)msg.arg3,
+                         (long)(msg.val1 / 10), (long)u_abs);
           break;
+        }
 
         case STR_LOG_EXTI_ARRIVAL:
           len = snprintf(buf, sizeof(buf),
@@ -454,11 +601,12 @@ static void prvTaskLogger(void *pvParameters)
 
         case STR_LOG_SS_END:
           len = snprintf(buf, sizeof(buf),
-                         "[%6lu ms] SS     FI    req=%lu R=%lu ms Q=%lu\r\n",
+                         "[%6lu ms] SS     FI    req=%lu R=%lu ms Q=%lu Servo=%lddeg\r\n",
                          (unsigned long)msg.tick,
                          (unsigned long)msg.arg1,
                          (unsigned long)msg.arg2,
-                         (unsigned long)msg.arg3);
+                         (unsigned long)msg.arg3,
+                         (long)msg.val1);
           break;
 
         case STR_LOG_SS_REPLENISH:
@@ -513,7 +661,7 @@ void STR_BusyWait_CPU_ms(uint32_t duration_ms)
   }
 
   const uint64_t target_cycles = ((uint64_t)SystemCoreClock / 1000ULL) * (uint64_t)duration_ms;
-  /* Salts > 100 us indiquen que la tasca ha estat desallotjada per una tasca o ISR */
+  /* Salts > 100 us indiquen que la tasca ha estat desallotjada per una altra tasca */
   const uint32_t max_step_cycles = SystemCoreClock / 10000U;
 
   uint64_t accumulated = 0ULL;
@@ -543,9 +691,9 @@ uint32_t STR_App_GetSSCapacity(void)
   return q_val;
 }
 
-void STR_App_Init(UART_HandleTypeDef *huart_log)
+void STR_App_Init(UART_HandleTypeDef *huart_log, const STR_HwHandles_t *hw)
 {
-  if (huart_log == NULL)
+  if ((huart_log == NULL) || (hw == NULL))
   {
     Error_Handler();
   }
@@ -556,7 +704,8 @@ void STR_App_Init(UART_HandleTypeDef *huart_log)
   s_activeCpuMask = 0U;
   prvUpdateCpuLeds();
 
-  STR_Drivers_Init(&s_sysState);
+  /* Inicialitza els drivers reals dels perifèrics Grove (ADC1, I2C1 LCD, TIM1 Servo) */
+  STR_Drivers_Init(hw, &s_sysState);
 
   s_logQueue = xQueueCreate(STR_LOG_QUEUE_LEN, sizeof(STR_LogMsg_t));
   if (s_logQueue == NULL)
@@ -576,6 +725,7 @@ void STR_App_Init(UART_HandleTypeDef *huart_log)
     Error_Handler();
   }
 
+  /* Pre-crea el pool de Q_max = 2 temporitzadors one-shot de reposicio */
   for (uint32_t i = 0U; i < STR_SS_Q_MAX; i++)
   {
     s_timerInUse[i] = 0U;
@@ -590,6 +740,7 @@ void STR_App_Init(UART_HandleTypeDef *huart_log)
     }
   }
 
+  /* Crea les 3 tasques del model RMS + la tasca auxiliar Logger */
   if (xTaskCreate(prvTaskTau1, "Tau1", STR_STACK_TAU1, NULL, STR_PRIO_TAU1, NULL) != pdPASS)
   {
     Error_Handler();
@@ -610,12 +761,21 @@ void STR_App_Init(UART_HandleTypeDef *huart_log)
     Error_Handler();
   }
 
-  prvLogEvent(STR_LOG_BOOT, STR_SS_Q_MAX, SystemCoreClock, 0U);
+  prvLogEvent(STR_LOG_BOOT,
+              STR_SS_Q_MAX,
+              SystemCoreClock,
+              s_sysState.lcd_ready ? 1U : 0U,
+              0,
+              0);
 }
 
 /**
  * @brief Callback HAL d'interrupcio externa per al boto del Grove (PF14 / D4)
- *        i opcionalment el boto d'usuari de la Nucleo (PC13).
+ *        i opcionalment el boto blau de la Nucleo (PC13).
+ *
+ *        Aplica debounce per programari de 250 ms, envia l'esdeveniment a SS
+ *        mitjancant xQueueSendFromISR() i demana canvi de context immediat si
+ *        SS es mes prioritari que la tasca interrompuda.
  */
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
@@ -638,6 +798,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
     return;
   }
 
+  /* Debounce per programari de 250 ms basat en el tick del kernel */
   TickType_t now = xTaskGetTickCountFromISR();
   if ((s_btnFirstPress == 0U) && ((now - s_lastBtnTick) < pdMS_TO_TICKS(STR_BTN_DEBOUNCE_MS)))
   {

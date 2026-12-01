@@ -3,6 +3,10 @@
   * @file    str_app.h
   * @brief   Nucli de planificacio en temps real (Exercici 5: RMS + Servidor
   *          Esporadic) per a STM32F767ZI + FreeRTOS (CMSIS_V2).
+  *
+  *          Defineix tots els parametres temporals (escalats 1 ms -> 1 s) i
+  *          la interficie publica que es crida des de main.c dins dels blocs
+  *          USER CODE protegits de STM32CubeMX.
   ******************************************************************************
   */
 
@@ -15,12 +19,16 @@ extern "C" {
 
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "str_drivers.h"
 #include <stdint.h>
 
 /* Exported constants --------------------------------------------------------*/
 
 /**
- * Escalat temporal de l'Exercici 5: 1 ms teoric -> 1 s real (1000 ms).
+ * Parametres temporals de l'Exercici 5 (escala 1 ms teoric -> 1 s real):
+ * - tau1 : T1 = 5 s, C1 = 1 s  (Prioritat Alta)
+ * - SS   : P  = 10 s, Q = 2 s, C_Ai = 1 s (Prioritat Mitjana)
+ * - tau2 : T2 = 10 s, C2 = 2 s (Prioritat Baixa)
  */
 #define STR_TAU1_PERIOD_MS          5000U
 #define STR_TAU1_COMPUTE_MS         1000U
@@ -33,8 +41,8 @@ extern "C" {
 #define STR_SS_COMPUTE_MS           1000U
 
 /**
- * Parametres del boto aperiòdic i cues internes.
- * STR_ALLOW_ONBOARD_USER_BTN = 1 permet provar en sec tambe amb B1 (PC13).
+ * Parametres d'interrupcio del boto i cues FreeRTOS.
+ * STR_ALLOW_ONBOARD_USER_BTN = 1 permet disparar SS tambe amb el boto B1 (PC13).
  */
 #define STR_BTN_DEBOUNCE_MS          250U
 #define STR_APERIODIC_QUEUE_LEN       16U
@@ -51,19 +59,21 @@ void STR_DWT_Init(void);
 
 /**
  * @brief Consumeix temps real de CPU (busy-wait) calibrat amb DWT->CYCCNT.
- *        Nomes acumula cicles mentre aquesta tasca te la CPU (resistent a preempcio).
- * @param duration_ms Temps de còmput C_i en mil·lisegons.
+ *        Nomes acumula cicles mentre la tasca te la CPU (resistent a preempcio).
+ * @param duration_ms Temps de comput C_i a consumir en mil·lisegons.
  */
 void STR_BusyWait_CPU_ms(uint32_t duration_ms);
 
 /**
- * @brief Crea les cues, semafors, software timers i tasques FreeRTOS (RMS).
+ * @brief Inicialitza els drivers Grove, les cues, semafors, software timers
+ *        de reposicio i les tasques FreeRTOS amb prioritats RMS.
  * @param huart_log Handler d'USART3 per a les traces segures per port serie.
+ * @param hw        Punter als handlers HAL dels perifèrics Grove (ADC1, I2C1, TIM1).
  */
-void STR_App_Init(UART_HandleTypeDef *huart_log);
+void STR_App_Init(UART_HandleTypeDef *huart_log, const STR_HwHandles_t *hw);
 
 /**
- * @brief Retorna la capacitat Q disponible del Servidor Esporadic de forma segura.
+ * @brief Retorna la capacitat Q disponible del Servidor Esporadic de forma atomica.
  * @return Capacitat actual dins [0, STR_SS_Q_MAX].
  */
 uint32_t STR_App_GetSSCapacity(void);
