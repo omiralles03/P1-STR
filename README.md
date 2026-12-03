@@ -131,5 +131,3 @@ P1-STR/
 1. Obriu el projecte `P1-STR` a **STM32CubeIDE** (*File → Open Projects from File System...*).
 2. Compileu amb **Project → Build Project** (`Debug`) i carregueu a la Nucleo-F767ZI amb **Run → Debug**.
 3. Obriu un terminal sèrie connectat al port **ST-Link Virtual COM Port** a **`115200` bauds, `8N1`, sense control de flux** (p. ex. `picocom -b 115200 /dev/ttyACM0` o el terminal integrat de STM32CubeIDE).
-
-``
